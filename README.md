@@ -102,6 +102,9 @@ Version 1 creates empty local databases only. It does not import production SQL
 dumps or media. Keep dumps outside this repo and import them manually when
 needed.
 
+Redacted WebExpo migration/deploy script references live in
+`docs/reference/webexpo/`.
+
 ## Useful Checks
 
 ```sh
