@@ -1,0 +1,11 @@
+.DS_Store
+
+# Local machine configuration and secrets
+config/sites.env
+
+# Runtime logs
+*.log
+
+# Editor state
+.idea/
+.vscode/

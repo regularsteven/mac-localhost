@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/../lib/common.sh"
+
+load_config
+
+status=0
+
+check_command() {
+  local name="$1"
+  local command_name="${2:-$1}"
+
+  if have "$command_name"; then
+    printf 'ok      %s\n' "$name"
+  else
+    printf 'missing %s\n' "$name"
+    status=1
+  fi
+}
+
+check_command "Homebrew" brew
+check_command "Git" git
+check_command "PHP" php
+check_command "Composer" composer
+check_command "Node" node
+check_command "NPM" npm
+check_command "MySQL client" mysql
+check_command "WP-CLI" wp
+check_command "Valet" valet
+check_command "FFmpeg" ffmpeg
+if have magick || have convert; then
+  printf 'ok      ImageMagick\n'
+else
+  printf 'missing ImageMagick\n'
+  status=1
+fi
+
+printf '\nSites root: %s\n' "$SITES_ROOT"
+while IFS=$'\t' read -r name type repo_path branch; do
+  if [[ "$type" == "wordpress" ]]; then
+    site_dir="$SITES_ROOT/$name"
+    theme_dir="$site_dir/public_html/wp-content/themes/webexpo-theme"
+    [[ -d "$site_dir/public_html" ]] && printf 'ok      %s WordPress root\n' "$name" || { printf 'missing %s WordPress root\n' "$name"; status=1; }
+    [[ -d "$theme_dir/.git" ]] && printf 'ok      %s theme checkout\n' "$name" || { printf 'missing %s theme checkout\n' "$name"; status=1; }
+  else
+    site_dir="$SITES_ROOT/$name"
+    [[ -d "$site_dir/.git" ]] && printf 'ok      %s checkout\n' "$name" || { printf 'missing %s checkout\n' "$name"; status=1; }
+    [[ -f "$site_dir/.env" ]] && printf 'ok      %s .env\n' "$name" || { printf 'missing %s .env\n' "$name"; status=1; }
+  fi
+done < <(read_sites)
+
+exit "$status"

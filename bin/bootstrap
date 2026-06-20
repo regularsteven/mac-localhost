@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/../lib/common.sh"
+
+ONLY="all"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  ./bin/bootstrap [--only deps|valet|db|sites|all]
+
+This script is idempotent and public-safe:
+  - it creates ignored local config when missing
+  - it skips existing project folders
+  - it leaves existing databases/users in place
+  - it never drops local data
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --only)
+      ONLY="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "Unknown argument: $1"
+      ;;
+  esac
+done
+
+case "$ONLY" in
+  all|deps|valet|db|sites) ;;
+  *) fail "--only must be one of: deps, valet, db, sites, all" ;;
+esac
+
+run_step() {
+  local step="$1"
+  [[ "$ONLY" == "all" || "$ONLY" == "$step" ]]
+}
+
+ensure_local_config
+load_config
+
+validate_config() {
+  [[ -n "$SITES_ROOT" ]] || fail "SITES_ROOT cannot be blank."
+  [[ -n "$LOCAL_DB_PASSWORD" ]] || fail "LOCAL_DB_PASSWORD cannot be blank. Set it in config/sites.env."
+
+  if [[ "$LOCAL_DB_PASSWORD" == *"'"* ]]; then
+    fail "LOCAL_DB_PASSWORD cannot contain a single quote."
+  fi
+}
+
+validate_config
+
+install_deps() {
+  have brew || fail "Homebrew is required. Install it from https://brew.sh and rerun this script."
+  log "Installing Homebrew dependencies from Brewfile..."
+  brew bundle --file="$ROOT_DIR/Brewfile"
+
+  log "Starting local Homebrew services..."
+  brew services start mysql || warn "Could not start mysql with brew services."
+  brew services start redis || warn "Could not start redis with brew services."
+  brew services start mailpit || warn "Could not start mailpit with brew services."
+}
+
+install_valet() {
+  have composer || fail "Composer is required before installing Valet."
+  composer global require laravel/valet
+
+  local composer_bin="$HOME/.composer/vendor/bin"
+  if [[ ":$PATH:" != *":$composer_bin:"* ]]; then
+    warn "Add Composer global bin to your shell PATH: $composer_bin"
+  fi
+
+  have valet || fail "Valet command was not found after Composer install. Check your PATH."
+  valet install
+}
+
+prompt_db_password_if_needed() {
+  if [[ -n "$DB_ROOT_PASSWORD" ]]; then
+    return 0
+  fi
+
+  read -rsp "MySQL password for $DB_ROOT_USER: " DB_ROOT_PASSWORD
+  printf '\n'
+}
+
+mysql_root() {
+  MYSQL_PWD="$DB_ROOT_PASSWORD" mysql -u "$DB_ROOT_USER" -h "$DB_HOST" -P "$DB_PORT" "$@"
+}
+
+db_exists() {
+  local db_name="$1"
+  local count
+  count="$(mysql_root -N -B -e "SELECT COUNT(*) FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = '$db_name';")"
+  [[ "$count" == "1" ]]
+}
+
+db_user_exists() {
+  local db_name="$1"
+  local count
+  count="$(mysql_root -N -B -e "SELECT COUNT(*) FROM mysql.user WHERE user = '$db_name' AND host = 'localhost';")"
+  [[ "$count" == "1" ]]
+}
+
+setup_databases() {
+  have mysql || fail "mysql client is required."
+  prompt_db_password_if_needed
+
+  while IFS=$'\t' read -r name _type _repo_path _branch; do
+    local db_name="$name"
+
+    if db_exists "$db_name"; then
+      log "Database exists, skipping: $db_name"
+    else
+      log "Creating database: $db_name"
+      mysql_root -e "CREATE DATABASE \`$db_name\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+    fi
+
+    if db_user_exists "$db_name"; then
+      log "Database user exists, skipping: $db_name"
+    else
+      log "Creating database user: $db_name"
+      mysql_root -e "CREATE USER '$db_name'@'localhost' IDENTIFIED BY '$LOCAL_DB_PASSWORD';"
+    fi
+
+    mysql_root -e "GRANT ALL PRIVILEGES ON \`$db_name\`.* TO '$db_name'@'localhost'; FLUSH PRIVILEGES;"
+  done < <(read_sites)
+}
+
+clone_or_skip() {
+  local repo_url="$1"
+  local target_dir="$2"
+  local branch="$3"
+
+  if [[ -d "$target_dir/.git" ]]; then
+    log "Checkout exists, skipping clone: $target_dir"
+    return 0
+  fi
+
+  if [[ -e "$target_dir" && -n "$(find "$target_dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+    warn "Directory exists and is not empty, skipping clone: $target_dir"
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$target_dir")"
+  git clone --branch "$branch" "$repo_url" "$target_dir"
+}
+
+set_env_value() {
+  local file="$1"
+  local key="$2"
+  local value="$3"
+  local replacement="$value"
+
+  replacement="${replacement//\\/\\\\}"
+  replacement="${replacement//&/\\&}"
+  replacement="${replacement//|/\\|}"
+
+  if grep -qE "^#?${key}=" "$file"; then
+    sed -i.bak -E "s|^#?${key}=.*|${key}=${replacement}|" "$file"
+    rm -f "$file.bak"
+  else
+    printf '%s=%s\n' "$key" "$value" >> "$file"
+  fi
+}
+
+setup_laravel_site() {
+  local name="$1"
+  local repo_path="$2"
+  local branch="$3"
+  local site_dir="$SITES_ROOT/$name"
+  local repo_url
+  repo_url="$(site_repo_url "$repo_path")"
+
+  clone_or_skip "$repo_url" "$site_dir" "$branch"
+  [[ -d "$site_dir" ]] || return 0
+
+  if [[ ! -f "$site_dir/.env" && -f "$site_dir/.env.example" ]]; then
+    cp "$site_dir/.env.example" "$site_dir/.env"
+  fi
+
+  if [[ -f "$site_dir/.env" ]]; then
+    set_env_value "$site_dir/.env" APP_URL "https://$name.test"
+    set_env_value "$site_dir/.env" DB_CONNECTION mysql
+    set_env_value "$site_dir/.env" DB_HOST "$DB_HOST"
+    set_env_value "$site_dir/.env" DB_PORT "$DB_PORT"
+    set_env_value "$site_dir/.env" DB_DATABASE "$name"
+    set_env_value "$site_dir/.env" DB_USERNAME "$name"
+    set_env_value "$site_dir/.env" DB_PASSWORD "$LOCAL_DB_PASSWORD"
+
+    if [[ "$name" == "readia" ]]; then
+      set_env_value "$site_dir/.env" SESSION_DOMAIN "readia.test"
+      set_env_value "$site_dir/.env" SANCTUM_STATEFUL_DOMAINS "readia.test"
+    fi
+
+    if [[ "$name" == "reshape" ]]; then
+      set_env_value "$site_dir/.env" APP_HOST "reshape.test"
+      set_env_value "$site_dir/.env" APP_PROTOCOL https
+      set_env_value "$site_dir/.env" APP_PORT 443
+      set_env_value "$site_dir/.env" SESSION_SECURE_COOKIE true
+    fi
+  fi
+
+  if bool_enabled "$RUN_COMPOSER_INSTALL" && [[ -f "$site_dir/composer.json" ]]; then
+    (cd "$site_dir" && composer install)
+  fi
+
+  if bool_enabled "$RUN_NPM_INSTALL" && [[ -f "$site_dir/package.json" ]]; then
+    (cd "$site_dir" && npm install)
+  fi
+
+  if [[ -f "$site_dir/artisan" ]]; then
+    if [[ -f "$site_dir/.env" ]] && grep -q '^APP_KEY=$' "$site_dir/.env"; then
+      (cd "$site_dir" && php artisan key:generate)
+    fi
+
+    if bool_enabled "$RUN_MIGRATIONS"; then
+      (cd "$site_dir" && php artisan migrate)
+    fi
+  fi
+
+  if have valet; then
+    (cd "$site_dir" && valet link "$name" >/dev/null && valet secure "$name")
+  else
+    warn "Valet not found; skipping valet link for $name"
+  fi
+}
+
+setup_wordpress_site() {
+  local name="$1"
+  local repo_path="$2"
+  local branch="$3"
+  local site_dir="$SITES_ROOT/$name"
+  local web_root="$site_dir/public_html"
+  local theme_dir="$web_root/wp-content/themes/webexpo-theme"
+  local repo_url
+  repo_url="$(site_repo_url "$repo_path")"
+
+  mkdir -p "$web_root"
+  ln -sfn "$web_root" "$site_dir/public"
+
+  if [[ ! -f "$web_root/wp-load.php" ]]; then
+    have wp || fail "WP-CLI is required to install WordPress core."
+    (cd "$web_root" && wp core download)
+  else
+    log "WordPress core exists, skipping download: $web_root"
+  fi
+
+  clone_or_skip "$repo_url" "$theme_dir" "$branch"
+
+  if bool_enabled "$RUN_NPM_INSTALL" && [[ -d "$theme_dir" && -f "$theme_dir/package.json" ]]; then
+    (cd "$theme_dir" && npm install)
+  fi
+
+  if [[ ! -f "$web_root/wp-config.php" ]]; then
+    (cd "$web_root" && wp config create \
+      --dbname="$name" \
+      --dbuser="$name" \
+      --dbpass="$LOCAL_DB_PASSWORD" \
+      --dbhost="$DB_HOST:$DB_PORT" \
+      --skip-check)
+  else
+    log "wp-config.php exists, skipping creation."
+  fi
+
+  if have valet; then
+    (cd "$site_dir" && valet link "$name" >/dev/null && valet secure "$name")
+  else
+    warn "Valet not found; skipping valet link for $name"
+  fi
+}
+
+setup_sites() {
+  mkdir -p "$SITES_ROOT"
+
+  while IFS=$'\t' read -r name type repo_path branch; do
+    log "Setting up $name..."
+    case "$type" in
+      laravel) setup_laravel_site "$name" "$repo_path" "$branch" ;;
+      wordpress) setup_wordpress_site "$name" "$repo_path" "$branch" ;;
+      *) fail "Unknown site type '$type' for $name" ;;
+    esac
+  done < <(read_sites)
+
+  if have valet; then
+    valet restart
+  fi
+}
+
+if run_step deps; then
+  install_deps
+fi
+
+if run_step valet; then
+  install_valet
+fi
+
+if run_step db; then
+  setup_databases
+fi
+
+if run_step sites; then
+  setup_sites
+fi
+
+log "Bootstrap complete."
